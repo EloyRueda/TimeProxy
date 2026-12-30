@@ -1,0 +1,6 @@
+usage.json
+config.json
+venv/
+.mitmproxy/
+__pycache__/
+.gitconfig
