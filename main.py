@@ -15,6 +15,14 @@ KEEP_DAYS = 1     # días que se conservan (sólo 1)
 def today():
     return time.strftime("%Y-%m-%d")
 
+def get_client_ip(flow: http.HTTPFlow) -> str:
+    peer = getattr(flow.client_conn, "peername", None)
+    if peer and len(peer) >= 1 and peer[0]:
+        ip = str(peer[0])
+        if ip.startswith("::ffff:"):
+            ip = ip[7:]
+        return ip
+    return "unknown"
 
 class TimeLimiter:
     def __init__(self):
@@ -88,40 +96,53 @@ class TimeLimiter:
         return None
 
     def request(self, flow: http.HTTPFlow):
-        d = today()
-        if d != self.current_day:
-            self.current_day = d
+        if flow.request.method == "CONNECT":
+            return
+
+        day_str = today()
+        if day_str != self.current_day:
+            self.flush(force=True)
+            self.current_day = day_str
             self.prune()
+            self.last_seen.clear()
 
         self.reload_config()
-        limits = self.config.get("domain_limits", {})
-        matched = self.match_domain(flow.request.pretty_host)
-        if matched:
-            key, limit = matched, limits[matched]
-        else:
-            key, limit = "global", self.config.get("default_time_limit_seconds", 86400)
 
-        day = self.usage.setdefault(today(), {})
-        used = day.get(key, 0)
+        host = flow.request.pretty_host or flow.request.host or ""
+        matched = self.match_domain(host)
+        domain_limits = self.config.get("domain_limits", {})
+        default_limit = self.config.get("default_time_limit_seconds", 86400)
+
+        if matched is not None:
+            key = matched
+            limit = domain_limits.get(matched, default_limit)
+        else:
+            key = "global"
+            limit = default_limit
+
+        client_ip = get_client_ip(flow)
+        day = self.usage.setdefault(day_str, {})
+        client_usage = day.setdefault(client_ip, {})
+        used = client_usage.get(key, 0)
 
         if limit == 0 or (limit > 0 and used >= limit):
             try:
                 with open(HTML_403_FILE, encoding="utf-8") as f:
                     body = f.read()
             except Exception:
-                body = "<h1>403 Límite de tiempo alcanzado para este sitio</h1>"
+                body = "<h1>ERROR 403: Límite de tiempo alcanzado para este sitio</h1>"
             flow.response = http.Response.make(
                 403, body, {"Content-Type": "text/html; charset=utf-8"}
             )
             return
 
-        # Sumar tiempo de uso activo
         now = time.time()
-        last = self.last_seen.get(key)
+        seen_key = (client_ip, key)
+        last = self.last_seen.get(seen_key)
         if last is not None and 0 < now - last <= GAP:
-            day[key] = used + (now - last)
+            client_usage[key] = used + (now - last)
             self.dirty = True
-        self.last_seen[key] = now
+        self.last_seen[seen_key] = now
         self.flush()
 
     def done(self):
